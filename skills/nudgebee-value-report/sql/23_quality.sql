@@ -21,25 +21,24 @@ analysed AS (
     AND ela.analysis_type NOT IN ('playbook_fold', 'remediation_planning')
 ),
 check_calls AS (
+  -- By tool only: the report's role cannot read tool call arguments (commands may hold secrets or customer data),
+  -- so a shell command counts as a "commands" check without naming the program it ran.
   SELECT tc.conversation_id,
     CASE
-      WHEN tc.tool_name IN ('kubectl_execute') OR cmd.word IN ('kubectl', 'helm') THEN 'kubernetes'
+      WHEN tc.tool_name IN ('kubectl_execute') THEN 'kubernetes'
       WHEN tc.tool_name IN ('aws_execute', 'gcloud_execute', 'azure_execute', 'resource_search_execute',
-        'cloud_resource_search_execute', 'vm_execute', 'vm_list_execute', 'server_command_executor')
-        OR cmd.word IN ('aws', 'gcloud', 'gsutil', 'bq', 'az') THEN 'cloud'
-      WHEN tc.tool_name IN ('logs_execute_v2', 'fetch_logs_direct', 'logs') OR cmd.word = 'nbctl logs' THEN 'logs'
+        'cloud_resource_search_execute', 'vm_execute', 'vm_list_execute', 'server_command_executor') THEN 'cloud'
+      WHEN tc.tool_name IN ('logs_execute_v2', 'fetch_logs_direct', 'logs') THEN 'logs'
       WHEN tc.tool_name IN ('prometheus_execute', 'analyze_metric_series', 'metrics_list', 'metrics', 'metrics_label_values',
         'metrics_series_match', 'metrics_labels_list', 'datadog_metrics_execute', 'promql_query', 'search_metrics',
-        'site24x7_metrics', 'sciencelogic_metrics', 'anomaly_execute') OR cmd.word = 'nbctl metrics' THEN 'metrics'
-      WHEN tc.tool_name IN ('traces_execute', 'traces', 'datadog_traces_execute') OR cmd.word = 'nbctl traces' THEN 'traces'
+        'site24x7_metrics', 'sciencelogic_metrics', 'anomaly_execute') THEN 'metrics'
+      WHEN tc.tool_name IN ('traces_execute', 'traces', 'datadog_traces_execute') THEN 'traces'
       WHEN tc.tool_name IN ('code_analyzer', 'cli', 'file_view', 'rg', 'file_find', 'git', 'repo_clone', 'github_execute',
-        'gh', 'glab', 'git_fetch', 'load_repo_context', 'github') OR cmd.word IN ('gh', 'git', 'glab') THEN 'code'
-      WHEN tc.tool_name IN ('postgres_query_execute', 'postgres') OR cmd.word IN ('psql', 'mysql', 'redis-cli') THEN 'databases'
+        'gh', 'glab', 'git_fetch', 'load_repo_context', 'github') THEN 'code'
+      WHEN tc.tool_name IN ('postgres_query_execute', 'postgres') THEN 'databases'
+      WHEN tc.tool_name = 'shell_execute' THEN 'commands'
     END AS source
   FROM llm_conversation_tool_calls tc
-  CROSS JOIN LATERAL (SELECT CASE WHEN tc.tool_name = 'shell_execute' THEN
-      substring(tc.parameters FROM '"command"\s*:\s*"\s*(?:[A-Za-z_]+=\$\()?(nbctl\s+(?:logs|metrics|traces)|[a-z0-9_-]+)') END AS raw) w
-  CROSS JOIN LATERAL (SELECT regexp_replace(w.raw, '\s+', ' ', 'g') AS word) cmd
   WHERE tc.conversation_id IN (SELECT id FROM completed)
     AND tc.metadata->>'parent_tool_call_id' IS NULL
 ),

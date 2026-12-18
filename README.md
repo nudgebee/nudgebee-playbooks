@@ -167,18 +167,22 @@ engineer hours and money saved, and the further savings Nudgebee has already fou
 It writes one HTML file that prints cleanly to PDF.
 
 It comes with the same plugin as the automation skill (install it as above). It needs
-`psql` and `python3`. On a Kubernetes install, connect once from a terminal; it reads the
-database URL from the install's Secret, port-forwards the database if it runs in the
-cluster, and saves the URL to `~/.config/nudgebee/db`, readable only by you, without
-showing it:
+`psql` and `python3`. On a Kubernetes install, connect once from a terminal:
 
 ```bash
 ~/.claude/plugins/marketplaces/nudgebee/skills/nudgebee-value-report/scripts/nbdb connect -n <namespace>
 ```
 
-Without cluster access, `nbdb login` asks for a Postgres URL instead. Every session is
-read-only by default; `nbdb readonly-role` prints SQL for a SELECT-only role if you want
-that guaranteed by the database. `nbdb disconnect` stops the port-forward.
+It uses the install's admin database URL (from its Kubernetes Secret) once, after you
+confirm, to create a database role `nudgebee_report` that can only read the columns the
+report needs: no credentials, prompts, tool outputs or chat text. Only that role's URL is
+saved, in `~/.config/nudgebee/db`, readable only by you. Prefer to create the role
+yourself, or no cluster access? `nbdb readonly-role` prints the SQL, and `nbdb login` saves
+the role's URL. Queries refuse to run as a user that could change data. `nbdb logout`
+stops the port-forward and deletes the saved URL.
+
+By default the report collects numbers and short names only. `--examples` adds a few RCA
+summaries for highlights; that text then reaches your Claude session.
 
 Ask Claude, for example: *"Make a Nudgebee impact report for the last four weeks for
 our management review; our engineers cost $70 an hour."*

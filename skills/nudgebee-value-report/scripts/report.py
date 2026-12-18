@@ -23,7 +23,8 @@ from zoneinfo import ZoneInfo
 HERE = os.path.dirname(os.path.abspath(__file__))
 SQL_DIR = os.path.join(os.path.dirname(HERE), "sql")
 NBDB = os.path.join(HERE, "nbdb")
-UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+MAX_WINDOW_DAYS = 92  # bounds the load the queries put on the database
 
 # Defaults are the product's own (Analytics tab) where it has one; the rest are deliberately conservative.
 DEFAULT_ASSUMPTIONS = {
@@ -38,15 +39,12 @@ DEFAULT_ASSUMPTIONS = {
 
 # ---------------------------------------------------------------- collect
 
-def run_sql_file(path, params):
-    sql = open(path).read()
-    if "-- @include investigations" in sql:
-        cte = open(os.path.join(SQL_DIR, "_investigations.cte.sql")).read()
-        sql = sql.replace("-- @include investigations", cte)
-    args = [NBDB, "file", "/dev/stdin"]
+def run_sql_file(name, params):
+    """Run one of the report's own queries (a name relative to sql/) through nbdb's read-only session."""
+    args = [NBDB, "run", name]
     for k, v in params.items():
         args += ["-v", f"{k}={v}"]
-    proc = subprocess.run(args, input=sql, capture_output=True, text=True)
+    proc = subprocess.run(args, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"exit {proc.returncode}")
     out = proc.stdout.strip()
@@ -117,24 +115,29 @@ def summarize_plans(rows):
 
 
 def cmd_tenants(_args):
-    print(json.dumps(run_sql_file(os.path.join(SQL_DIR, "tenants.sql"), {}), indent=2))
+    print(json.dumps(run_sql_file("tenants.sql", {}), indent=2))
 
 
 def cmd_collect(args):
     if not UUID_RE.match(args.tenant):
         sys.exit("--tenant must be a tenant id (uuid); run `report.py tenants`")
+    tenant_accounts = run_sql_file("accounts.sql", {"tenant": args.tenant}) or []
     include_unscoped = "false"
     if args.accounts:
         accounts = [a.strip() for a in args.accounts.split(",") if a.strip()]
+        outside = [a for a in accounts if a not in tenant_accounts]
+        if outside:
+            sys.exit(f"these accounts are not in tenant {args.tenant}: {', '.join(outside)}")
     else:
-        q = f"select string_agg(id::text, ',') from cloud_accounts where tenant = '{args.tenant}'"
-        res = subprocess.run([NBDB, "sql", q], capture_output=True, text=True, check=True).stdout.strip()
-        accounts = [a for a in res.split(",") if a]
+        accounts = tenant_accounts
         include_unscoped = "true"
     if not accounts or not all(UUID_RE.match(a) for a in accounts):
         sys.exit("no valid accounts in scope")
-    for d in (args.date_from, args.date_to):
-        dt.date.fromisoformat(d)
+    d_from, d_to = dt.date.fromisoformat(args.date_from), dt.date.fromisoformat(args.date_to)
+    if not d_from < d_to:
+        sys.exit("--from must be before --to (--to is exclusive)")
+    if (d_to - d_from).days > MAX_WINDOW_DAYS:
+        sys.exit(f"the window is limited to {MAX_WINDOW_DAYS} days; run one report per quarter")
     # The window is whole days in the customer's zone; the database stores UTC.
     zone = ZoneInfo(args.tz)
     to_utc = lambda d: dt.datetime.combine(dt.date.fromisoformat(d), dt.time(), zone).astimezone(dt.timezone.utc)
@@ -147,21 +150,21 @@ def cmd_collect(args):
         "include_unscoped": include_unscoped,
     }
     metrics, errors, fallbacks = {}, {}, {}
-    for name in sorted(os.listdir(SQL_DIR)):
-        if not re.match(r"^\d\d_.*\.sql$", name):
-            continue
-        key = name[3:-4]
+    names = sorted(n for n in os.listdir(SQL_DIR) if re.match(r"^\d\d_.*\.sql$", n))
+    if args.examples:
+        names.append("examples.sql")
+    for name in names:
+        key = name[3:-4] if re.match(r"^\d\d_", name) else name[:-4]
         sys.stderr.write(f"collect: {key} ... ")
         sys.stderr.flush()
         try:
-            metrics[key] = run_sql_file(os.path.join(SQL_DIR, name), params)
+            metrics[key] = run_sql_file(name, params)
             sys.stderr.write("ok\n")
         except Exception as exc:  # an older schema lacks a table/column: keep going, report it
             reason = error_line(exc)
-            legacy = os.path.join(SQL_DIR, "legacy", name)
-            if os.path.exists(legacy):
+            if os.path.exists(os.path.join(SQL_DIR, "legacy", name)):
                 try:
-                    metrics[key] = run_sql_file(legacy, params)
+                    metrics[key] = run_sql_file(f"legacy/{name}", params)
                     fallbacks[key] = reason
                     sys.stderr.write("ok (older version: approximate)\n")
                     continue
@@ -340,7 +343,7 @@ def hbars(rows, unit=""):
     out = ['<div class="bars">']
     for label, v, note in rows:
         w = max(100 * num(v) / top, 0.6)
-        out.append(f'<div class="bar-row" title="{E(label)}: {n(v)}{unit}"><div class="bar-label">{E(label)}</div>'
+        out.append(f'<div class="bar-row" title="{E(label)}: {n(v)}{E(unit)}"><div class="bar-label">{E(label)}</div>'
                    f'<div class="bar-track"><div class="bar-fill" style="width:{w:.1f}%"></div></div>'
                    f'<div class="bar-val">{n(v)}{E(unit)}<span class="bar-note">{E(note or "")}</span></div></div>')
     out.append("</div>")
@@ -506,7 +509,7 @@ def render(metrics, value, narrative):
     completed = num(inv.get("completed"))
     rated = num(q.get("feedback_helpful")) + num(q.get("feedback_not_helpful"))
 
-    o = [f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+    o = [f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\"><meta name='viewport' content='width=device-width,initial-scale=1'>"
          f"<title>Nudgebee impact report — {E(tenant)}</title><style>{CSS}</style></head><body><div class='page'>"]
     o.append(f"<header><div><div class='small'>NUDGEBEE IMPACT REPORT</div><h1>{E(tenant)}</h1>"
              f"<div class='sub'>{E(f)} to {E(last_day)} · {v['days']} days · {n(m['_params'].get('account_count'))} accounts</div></div>"
@@ -740,6 +743,7 @@ def cmd_render(args):
 
 
 def main():
+    os.umask(0o077)  # metrics.json, value.json and the report hold the customer's data: readable only by the user
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("tenants")
@@ -749,6 +753,8 @@ def main():
     c.add_argument("--from", dest="date_from", required=True)
     c.add_argument("--to", dest="date_to", required=True, help="exclusive")
     c.add_argument("--tz", default="UTC", help="IANA zone for office hours and daily buckets")
+    c.add_argument("--examples", action="store_true",
+                   help="also collect a few RCA texts for highlights (off by default: they are raw incident text)")
     c.add_argument("--out", default="metrics.json")
     vv = sub.add_parser("value")
     vv.add_argument("metrics")

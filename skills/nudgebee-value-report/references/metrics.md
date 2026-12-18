@@ -25,7 +25,7 @@ inflate a total. "Typical" = median.
 | `speed.act_gap_*_s` | Root cause ready → alert cleared at the source. Includes alerts that clear on their own, so it is an upper bound on the time people spent acting | `events.ends_at` |
 | `speed.runs` | How investigation runs started: automatic, on view, re-run, from a runbook | `event_log_analysis.trigger` |
 | `quality.explained_issues / eligible_issues` | Distinct high-severity issues with a finished RCA — "Problems we explained" | |
-| `quality.checks_*` | Data-source checks per investigation (kubectl, cloud, logs, metrics, traces, code, databases) | `llm_conversation_tool_calls` |
+| `quality.checks_*` | Data-source checks per investigation, by tool (kubectl, cloud, logs, metrics, traces, code, databases; shell commands as `commands`: the role cannot read command text) | `llm_conversation_tool_calls` |
 | `quality.feedback_*` | Thumbs up/down on investigations, one per person per alert | `llm_conversation_feedback` |
 | `fixes.investigations_with_fix` | Investigations whose alert has a remediation plan with at least one action | remediation stage |
 | `fixes.plan_summary` | Parsed plans, one per distinct alert (an alert investigated twice counts once): actions, fix vs mitigation, how many carry the exact command / verify / rollback | |
@@ -33,7 +33,7 @@ inflate a total. "Typical" = median.
 | `ai_cost.cost_usd` | LLM spend for those investigations | `llm_conversation_token_usage` |
 | `noise.*` | Alert-rule quality scores and threshold suggestions; `avoidable_firings` = firings in window × suggested reduction % | `event_threshold_suggestions` |
 | `recurring.*` | Issues that fired more than once; top 10 by firings | |
-| `examples` | Up to 12 urgent alerts with a finished RCA, for highlights | |
+| `examples` | Only with `collect --examples`: up to 8 urgent alerts with a finished RCA, for highlights. Untrusted text | |
 | `services.*` | Services / workloads with the most alerts (service key, else namespace/owner), how many were investigated | `events` |
 | `by_class` | Per alert type: investigations, typical time to root cause, SOP-followed and fix shares. Low SOP share = where a runbook would help | |
 | `weekly` | Per week (Monday start): alerts, investigations, SOP-followed, fix-proposed. Edge weeks are partial | |
