@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# nbdb — read-only access to a Nudgebee Postgres database for the value report.
+#
+#   nbdb login                 save the database URL (asked, not echoed)
+#   nbdb logout                delete the saved URL
+#   nbdb check                 connect once and print server version + schema level
+#   nbdb sql '<query>'         run one read-only query, print the result
+#   nbdb file <file.sql> [-v name=value ...]   run a .sql file (psql variables allowed)
+#
+# Credentials: NB_DB_URL from the environment if set, otherwise the file written by
+# `nbdb login` (~/.config/nudgebee/db, readable only by you).
+#
+# Every session is opened read-only (default_transaction_read_only=on), in UTC, with a
+# 120 s statement timeout, and the skill only runs SELECTs. That is a session default, not a
+# guarantee: connect with a database role that can only SELECT. The URL is passed to psql through
+# libpq environment variables, not on the command line, so it does not show in the process list.
+set -euo pipefail
+
+cred_file="${NB_DB_CREDENTIALS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/nudgebee/db}"
+
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; }
+
+need_psql() {
+  command -v psql >/dev/null 2>&1 || {
+    echo "nbdb: psql is not installed (macOS: brew install libpq; Debian/Ubuntu: apt install postgresql-client)" >&2
+    exit 2
+  }
+}
+
+load_url() {
+  [[ -n "${NB_DB_URL:-}" ]] && return 0
+  if [[ ! -f "$cred_file" ]]; then
+    echo "nbdb: no database URL. Run 'nbdb login' in a terminal, or set NB_DB_URL." >&2
+    exit 2
+  fi
+  local perms
+  perms="$(stat -c '%a' "$cred_file" 2>/dev/null || stat -f '%Lp' "$cred_file")"  # GNU first: on Linux `stat -f` means filesystem
+  if [[ "$perms" != "600" && "$perms" != "400" ]]; then
+    echo "nbdb: $cred_file is readable by others (mode $perms); run: chmod 600 \"$cred_file\"" >&2
+    exit 2
+  fi
+  NB_DB_URL="$(sed -n 's/^NB_DB_URL=//p' "$cred_file" | head -1)"
+}
+
+run_psql() {
+  need_psql
+  load_url
+  # Split the URL into libpq variables (PGHOST, PGPASSWORD, ...) and export them in a subshell, so the
+  # password never appears in any process's argv.
+  (
+    while IFS= read -r -d '' kv; do export "${kv?}"; done < <(NB_DB_URL="$NB_DB_URL" python3 -c '
+import os, sys, urllib.parse as u
+p = u.urlsplit(os.environ["NB_DB_URL"])
+q = dict(u.parse_qsl(p.query))
+vals = {"PGHOST": p.hostname, "PGPORT": p.port, "PGUSER": u.unquote(p.username or ""),
+        "PGPASSWORD": u.unquote(p.password or ""), "PGDATABASE": u.unquote(p.path.lstrip("/")),
+        "PGSSLMODE": q.get("sslmode")}
+for k, v in vals.items():
+    if v not in (None, ""):
+        sys.stdout.write(f"{k}={v}\0")
+')
+    [[ -n "${PGHOST:-}" ]] || { echo "nbdb: could not read a host from the database URL" >&2; exit 2; }
+    export PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=120000 -c TimeZone=UTC"
+    export PGCONNECT_TIMEOUT=15 PGAPPNAME=nudgebee-value-report
+    exec psql -X -q -v ON_ERROR_STOP=1 "$@"
+  )
+}
+
+case "${1:-}" in
+  login)
+    need_psql
+    read -r -s -p "Postgres URL (postgresql://user:password@host:port/nudgebee, not shown): " url
+    echo
+    [[ "$url" == postgres://* || "$url" == postgresql://* ]] || {
+      echo "nbdb: expected a postgresql:// URL" >&2
+      exit 2
+    }
+    NB_DB_URL="$url" run_psql -Atc "select 1" >/dev/null || {
+      echo "nbdb: could not connect with that URL — nothing saved" >&2
+      exit 1
+    }
+    mkdir -p "$(dirname "$cred_file")"
+    (umask 077 && printf 'NB_DB_URL=%s\n' "$url" >"$cred_file")
+    chmod 600 "$cred_file"
+    echo "nbdb: connected; saved to $cred_file"
+    ;;
+  logout)
+    rm -f "$cred_file" && echo "nbdb: removed $cred_file"
+    ;;
+  check)
+    run_psql -Atc "select 'postgres ' || current_setting('server_version') || ', read_only=' || current_setting('transaction_read_only')
+      || ', tenants=' || (select count(*) from tenant)
+      || ', events=' || (select count(*) from events where created_at > now() - interval '30 days') || ' in the last 30 days'"
+    ;;
+  sql)
+    shift
+    run_psql -Atc "${1:?nbdb sql needs a query}"
+    ;;
+  file)
+    shift
+    file="${1:?nbdb file needs a .sql path}"
+    shift
+    run_psql -At "$@" -f "$file"
+    ;;
+  ""|-h|--help|help)
+    usage
+    ;;
+  *)
+    echo "nbdb: unknown command '$1'" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

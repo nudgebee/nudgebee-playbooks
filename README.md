@@ -156,3 +156,31 @@ variables `NB_API_TOKEN` and `NB_URL` also work and take precedence over the fil
 
 Ask Claude, for example: *"Build a Nudgebee automation that diagnoses EC2 CPU alarms
 across all my AWS accounts and offers a restart with Slack approval."*
+
+## Claude skill: Nudgebee impact report
+
+`skills/nudgebee-value-report/` builds an executive report of what Nudgebee did for a
+team over a period, read directly from the Nudgebee database: alerts received and how
+they were condensed, time to pick up an alert, find the SOP, analyse and reach a root
+cause, how often an SOP was followed, how many issues were explained, fixes proposed,
+engineer hours and money saved, and the further savings Nudgebee has already found.
+It writes one HTML file that prints cleanly to PDF.
+
+It comes with the same plugin as the automation skill (install it as above). It needs
+`psql` and `python3`, and a connection to the Nudgebee Postgres database, best with a
+read-only user. Save the database URL once from a terminal (asked, not shown, stored in
+`~/.config/nudgebee/db`, readable only by you):
+
+```bash
+~/.claude/plugins/marketplaces/nudgebee/skills/nudgebee-value-report/scripts/nbdb login
+```
+
+Every session it opens is read-only. `NB_DB_URL` in the environment also works.
+
+Ask Claude, for example: *"Make a Nudgebee impact report for the last four weeks for
+our management review; our engineers cost $70 an hour."*
+
+Hours and money are modelled from per-task engineer minutes (defaults in
+`references/value-model.md`, override any of them); counts and durations are measured.
+The report shows the basis of every value line and keeps value already delivered apart
+from value that is available but not yet collected.

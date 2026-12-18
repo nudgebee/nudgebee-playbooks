@@ -1,11 +1,13 @@
 {
   "name": "nudgebee",
-  "owner": { "name": "Nudgebee" },
+  "owner": {
+    "name": "Nudgebee"
+  },
   "plugins": [
     {
       "name": "nudgebee-automation",
       "source": "./",
-      "description": "Design, build, test and debug Nudgebee automations through the Nudgebee API."
+      "description": "Design, build, test and debug Nudgebee automations through the Nudgebee API, and build an executive impact report from the Nudgebee database."
     }
   ]
 }
