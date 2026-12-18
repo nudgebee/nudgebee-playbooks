@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# nbdb — the value report's access to a Nudgebee Postgres database, through a role that can only read.
+#
+#   nbdb connect [-n namespace] [--context ctx] [--secret name] [--yes]
+#                              with the install's admin database URL (read from its Kubernetes Secret, used once,
+#                              never saved), create or refresh the read-only role nudgebee_report; port-forward an
+#                              in-cluster database; save only the read-only role's URL
+#   nbdb login                 save a URL by hand (asked, not echoed) — for a role an admin created themselves
+#   nbdb readonly-role         print the SQL that creates the read-only role, for an admin to run themselves
+#   nbdb check                 connect once; confirm the role cannot change data
+#   nbdb run <file.sql> [-v key=value ...]   run one of the report's own queries (nothing else)
+#   nbdb disconnect            stop the port-forward
+#   nbdb logout                stop the port-forward and delete the saved URL
+#
+# The saved URL lives in ~/.config/nudgebee/db (mode 600), or $NB_DB_URL if set. Every query is refused when
+# the connected user could change data (a superuser, or one allowed to write to events), unless
+# NBDB_ALLOW_PRIVILEGED=1. Passwords are passed to psql through libpq environment variables, never argv.
+set -euo pipefail
+umask 077
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SQL_DIR="$(dirname "$HERE")/sql"
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/nudgebee"
+cred_file="${NB_DB_CREDENTIALS_FILE:-$cfg_dir/db}"
+state_dir="$(dirname "$cred_file")"
+pf_pid_file="$state_dir/db-port-forward.pid"
+pf_log_file="$state_dir/db-port-forward.log"
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+die() { echo "nbdb: $*" >&2; exit 2; }
+
+need_psql() {
+  command -v psql >/dev/null 2>&1 ||
+    die "psql is not installed (macOS: brew install libpq; Debian/Ubuntu: apt install postgresql-client)"
+}
+
+dburl() { python3 "$HERE/_dburl.py" "$@"; }
+
+load_url() {
+  [[ -n "${NB_DB_URL:-}" ]] && return 0
+  [[ -e "$cred_file" ]] || die "no database connection. Run 'nbdb connect' (or 'nbdb login') in a terminal."
+  [[ -L "$cred_file" ]] && die "$cred_file is a symbolic link; refusing to read it"
+  [[ -O "$cred_file" ]] || die "$cred_file is not owned by you; refusing to read it"
+  local perms
+  perms="$(stat -c '%a' "$cred_file" 2>/dev/null || stat -f '%Lp' "$cred_file")" # GNU first: on BSD -c fails
+  [[ "$perms" == "600" || "$perms" == "400" ]] ||
+    die "$cred_file is readable by others (mode $perms); run: chmod 600 \"$cred_file\""
+  NB_DB_URL="$(sed -n 's/^NB_DB_URL=//p' "$cred_file" | head -1)"
+}
+
+# The folder holding the saved URL, the pid and the log: created private, and refused if anyone else can write to it.
+ensure_state_dir() {
+  mkdir -p "$state_dir"
+  [[ -O "$state_dir" && ! -L "$state_dir" ]] || die "$state_dir is not a folder owned by you"
+  local perms
+  perms="$(stat -c '%a' "$state_dir" 2>/dev/null || stat -f '%Lp' "$state_dir")"
+  [[ "$perms" =~ ^[0-7]?[0-7][0145][0145]$ ]] || die "$state_dir can be written by others (mode $perms); use a private folder"
+}
+
+save_url() {
+  ensure_state_dir
+  local tmp
+  tmp="$(mktemp "$state_dir/.db.XXXXXX")"   # created 0600, then moved into place in one step
+  printf 'NB_DB_URL=%s\n' "$1" >"$tmp"
+  mv -f "$tmp" "$cred_file"
+}
+
+# psql with the URL's libpq variables exported in a subshell. $1 = read-only|admin, the rest go to psql.
+psql_with() {
+  local mode="$1" url="$2"
+  shift 2
+  need_psql
+  (
+    # Only this URL's settings: no PGSERVICE, PGPASSFILE, PGOPTIONS or other PG* left in the environment.
+    local v
+    for v in $(compgen -e); do [[ "$v" == PG* ]] && unset "$v"; done
+    while IFS= read -r -d '' kv; do export "${kv?}"; done < <(NB_URL="$url" dburl env)
+    [[ -n "${PGHOST:-}" ]] || die "could not read a host from the database URL"
+    if [[ "$mode" == read-only ]]; then
+      export PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=60000 -c TimeZone=UTC"
+    fi
+    # Never send a password in clear text, whatever the server (or something on its port) asks for.
+    export PGREQUIRE_AUTH='!password'
+    export PGCONNECT_TIMEOUT=15 PGAPPNAME=nudgebee-value-report
+    exec psql -X -q -v ON_ERROR_STOP=1 "$@"
+  )
+}
+
+# Refuses, inside the same session as the query, a user that could change data.
+GUARD_SQL="DO \$nbguard\$ BEGIN
+  IF (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+     OR (to_regrole('pg_write_all_data') IS NOT NULL AND pg_has_role(current_user, 'pg_write_all_data', 'USAGE'))
+     OR EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                  AND n.nspname NOT LIKE 'pg_toast%'
+                  AND (has_table_privilege(c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE')
+                       OR has_any_column_privilege(c.oid, 'INSERT,UPDATE'))) THEN
+    RAISE EXCEPTION 'nbdb: user % can change data; connect with the read-only role (nbdb connect) or set NBDB_ALLOW_PRIVILEGED=1', current_user;
+  END IF;
+END \$nbguard\$;"
+
+guard() { [[ "${NBDB_ALLOW_PRIVILEGED:-}" == 1 ]] && echo "" || echo "$GUARD_SQL"; }
+
+check_port_forward() {
+  if [[ -f "$pf_pid_file" ]] && ! kill -0 "$(cat "$pf_pid_file")" 2>/dev/null; then
+    die "the database port-forward has stopped (laptop sleep, pod restart?). Run 'nbdb connect' again."
+  fi
+}
+
+stop_port_forward() {
+  [[ -f "$pf_pid_file" ]] || return 0
+  local pid
+  pid="$(cat "$pf_pid_file")"
+  # Only stop it if it is still the exact port-forward we started (a reused pid is left alone).
+  if [[ -n "$pid" && -f "$pf_pid_file.cmd" ]] && [[ "$(ps -o command= -p "$pid" 2>/dev/null)" == "$(cat "$pf_pid_file.cmd")" ]]; then
+    kill "$pid" 2>/dev/null || true
+    echo "nbdb: stopped the database port-forward (pid $pid)"
+  fi
+  rm -f "$pf_pid_file" "$pf_pid_file.cmd"
+}
+
+# nbdb run: only the report's own .sql files, only known variables, values from a safe character set.
+run_query() {
+  local name="${1:?nbdb run needs a query file name}"
+  shift
+  [[ "$name" =~ ^(legacy/)?[0-9a-z_]+\.sql$ ]] || die "not one of the report's queries: $name"
+  local file="$SQL_DIR/$name"
+  [[ -f "$file" && ! -L "$file" ]] || die "no such query: $name"
+  local -a vars=()
+  while [[ $# -gt 0 ]]; do
+    [[ "$1" == -v && $# -ge 2 ]] || die "nbdb run accepts only -v key=value"
+    local key="${2%%=*}" value="${2#*=}"
+    [[ "$key" =~ ^(tenant|accounts|from|to|tz|include_unscoped)$ ]] || die "unknown variable: $key"
+    [[ "$value" =~ ^[A-Za-z0-9_:+/{},.\ -]*$ ]] || die "unexpected characters in $key"
+    vars+=(-v "$2")
+    shift 2
+  done
+  load_url
+  check_port_forward
+  { guard
+    python3 -c '
+import sys
+sql = open(sys.argv[1]).read()
+if "-- @include investigations" in sql:
+    sql = sql.replace("-- @include investigations", open(sys.argv[2]).read())
+sys.stdout.write(sql)' "$file" "$SQL_DIR/_investigations.cte.sql"
+  } | psql_with read-only "$NB_DB_URL" -At ${vars[@]+"${vars[@]}"} -f -
+}
+
+connect() {
+  local ns="nudgebee" ctx="" secret="nudgebee" yes=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -n|--namespace) ns="${2:?}"; shift 2 ;;
+      --context) ctx="${2:?}"; shift 2 ;;
+      --secret) secret="${2:?}"; shift 2 ;;
+      --yes) yes=1; shift ;;
+      *) die "connect: unknown option $1" ;;
+    esac
+  done
+  command -v kubectl >/dev/null 2>&1 || die "kubectl is not installed"
+  need_psql
+  ensure_state_dir
+  local -a kc=(kubectl)
+  [[ -n "$ctx" ]] && kc+=(--context "$ctx")
+  kc+=(-n "$ns")
+
+  # The chart keeps the services' database URL in the "nudgebee" Secret (or the one named in
+  # global.existingNudgebeeSecretName), key APP_DATABASE_URL. It is used once below and never saved.
+  local ADMIN_URL
+  ADMIN_URL="$("${kc[@]}" get secret -o jsonpath='{.data.APP_DATABASE_URL}' -- "$secret" 2>/dev/null | base64 -d 2>/dev/null || true)"
+  if [[ -z "$ADMIN_URL" ]]; then
+    echo "nbdb: no APP_DATABASE_URL in Secret '$secret' in namespace '$ns'." >&2
+    echo "      Pass the namespace (-n), the kube context (--context) or your own Secret's name (--secret)," >&2
+    echo "      or have an admin run 'nbdb readonly-role' and save that role with 'nbdb login'." >&2
+    exit 1
+  fi
+  echo "nbdb: found the admin database URL in Secret $ns/$secret (not shown, not saved)"
+
+  local host port
+  host="$(NB_URL="$ADMIN_URL" dburl field host)"
+  port="$(NB_URL="$ADMIN_URL" dburl field port)"
+  # A short name ("postgresql") or a *.svc name is a Service inside the cluster: reach it through a port-forward.
+  if [[ "$host" != *.* || "$host" == *.svc || "$host" == *.svc.* ]]; then
+    local svc="${host%%.*}" svc_ns="$ns"
+    [[ "$host" == *.*.svc* ]] && svc_ns="$(echo "$host" | cut -d. -f2)"
+    local -a kn=(kubectl)
+    [[ -n "$ctx" ]] && kn+=(--context "$ctx")
+    kn+=(-n "$svc_ns")
+    [[ -n "$("${kn[@]}" get endpoints -o jsonpath='{.subsets[*].addresses[*].ip}' -- "$svc" 2>/dev/null)" ]] ||
+      die "Service $svc_ns/$svc has no running database pod behind it (is Postgres scaled down?)"
+    stop_port_forward
+    ensure_state_dir
+    local lport="" i
+    # kubectl picks a free local port itself (":<port>"), so nothing else can take it between choosing and binding.
+    : >"$pf_log_file"
+    nohup "${kn[@]}" port-forward --address 127.0.0.1 "svc/$svc" ":$port" >"$pf_log_file" 2>&1 &
+    echo $! >"$pf_pid_file"
+    for i in $(seq 1 60); do
+      lport="$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9][0-9]*\) .*/\1/p' "$pf_log_file" | head -1)"
+      [[ -n "$lport" ]] && break
+      kill -0 "$(cat "$pf_pid_file")" 2>/dev/null || break
+      sleep 0.5
+    done
+    if [[ -z "$lport" ]] || ! kill -0 "$(cat "$pf_pid_file")" 2>/dev/null; then
+      echo "nbdb: port-forward to svc/$svc in $svc_ns did not start:" >&2
+      tail -3 "$pf_log_file" >&2
+      kill "$(cat "$pf_pid_file")" 2>/dev/null || true
+      rm -f "$pf_pid_file"
+      exit 1
+    fi
+    ps -o command= -p "$(cat "$pf_pid_file")" >"$pf_pid_file.cmd"
+    echo "nbdb: port-forward svc/$svc ($svc_ns) -> 127.0.0.1:$lport running in the background (pid $(cat "$pf_pid_file"))"
+    ADMIN_URL="$(NB_URL="$ADMIN_URL" dburl with-host 127.0.0.1 "$lport")"
+  else
+    echo "nbdb: the database is outside the cluster ($host); connecting to it directly"
+  fi
+
+  cat <<EOF
+nbdb: with the admin URL, this will create (or refresh) a database role 'nudgebee_report' that can only
+      SELECT the columns the report reads (alerts, investigation results, fix plans, run metadata — no
+      credentials, chat messages, prompts or tool-call arguments/outputs), is read-only, and is limited to
+      3 connections and 60 s per query. Only that role's URL is saved.
+EOF
+  if [[ -z "$yes" ]]; then
+    [[ -t 0 ]] || { stop_port_forward >/dev/null; die "run this in a terminal to confirm, or pass --yes"; }
+    local answer
+    read -r -p "Create the read-only role now? [y/N] " answer
+    [[ "$answer" == y || "$answer" == Y ]] || { stop_port_forward >/dev/null; die "nothing changed"; }
+  fi
+
+  local NB_NEW_PASSWORD
+  NB_NEW_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+  printf '%s\n' "$NB_NEW_PASSWORD" | python3 "$HERE/report_role.py" --password-stdin |
+    psql_with admin "$ADMIN_URL" -f - >/dev/null ||
+    { stop_port_forward >/dev/null; die "could not create the read-only role with the admin URL — nothing saved"; }
+  local role_url
+  role_url="$(NB_URL="$ADMIN_URL" NB_NEW_PASSWORD="$NB_NEW_PASSWORD" dburl with-login)"
+  unset ADMIN_URL NB_NEW_PASSWORD
+
+  { guard; echo "select 1;"; } | psql_with read-only "$role_url" -At -f - >/dev/null ||
+    { stop_port_forward >/dev/null; die "the new role could not connect — nothing saved"; }
+  save_url "$role_url"
+  echo "nbdb: connected as nudgebee_report (read-only); saved to $cred_file"
+  echo "nbdb: if the port-forward stops (laptop sleep, pod restart), run 'nbdb connect' again."
+  echo "nbdb: when done: 'nbdb logout'. An admin can remove the role with: DROP OWNED BY nudgebee_report; DROP ROLE nudgebee_report;"
+}
+
+case "${1:-}" in
+  connect)
+    shift
+    connect "$@"
+    ;;
+  login)
+    need_psql
+    read -r -s -p "Postgres URL of a read-only role (postgresql://user:password@host:port/db, not shown): " url
+    echo
+    [[ "$url" == postgres://* || "$url" == postgresql://* ]] || die "expected a postgresql:// URL"
+    { guard; echo "select 1;"; } | psql_with read-only "$url" -At -f - >/dev/null ||
+      die "could not connect with that URL, or it can change data — nothing saved"
+    save_url "$url"
+    echo "nbdb: connected; saved to $cred_file"
+    ;;
+  readonly-role)
+    python3 "$HERE/report_role.py" --placeholder
+    ;;
+  check)
+    load_url
+    check_port_forward
+    { guard
+      echo "select 'postgres ' || current_setting('server_version') || ', user=' || current_user
+        || ', read_only=' || current_setting('transaction_read_only')
+        || ', events=' || (select count(*) from events where created_at > now() - interval '30 days') || ' in the last 30 days';"
+    } | psql_with read-only "$NB_DB_URL" -At -f -
+    ;;
+  run)
+    shift
+    run_query "$@"
+    ;;
+  disconnect)
+    stop_port_forward
+    ;;
+  logout)
+    stop_port_forward
+    rm -f "$cred_file" && echo "nbdb: removed $cred_file"
+    ;;
+  ""|-h|--help|help)
+    usage
+    ;;
+  *)
+    usage >&2
+    die "unknown command '$1'"
+    ;;
+esac

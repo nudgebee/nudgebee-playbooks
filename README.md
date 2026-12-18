@@ -156,3 +156,38 @@ variables `NB_API_TOKEN` and `NB_URL` also work and take precedence over the fil
 
 Ask Claude, for example: *"Build a Nudgebee automation that diagnoses EC2 CPU alarms
 across all my AWS accounts and offers a restart with Slack approval."*
+
+## Claude skill: Nudgebee impact report
+
+`skills/nudgebee-value-report/` builds an executive report of what Nudgebee did for a
+team over a period, read directly from the Nudgebee database: alerts received and how
+they were condensed, time to pick up an alert, find the SOP, analyse and reach a root
+cause, how often an SOP was followed, how many issues were explained, fixes proposed,
+engineer hours and money saved, and the further savings Nudgebee has already found.
+It writes one HTML file that prints cleanly to PDF.
+
+It comes with the same plugin as the automation skill (install it as above). It needs
+`psql` and `python3`. On a Kubernetes install, connect once from a terminal:
+
+```bash
+~/.claude/plugins/marketplaces/nudgebee/skills/nudgebee-value-report/scripts/nbdb connect -n <namespace>
+```
+
+It uses the install's admin database URL (from its Kubernetes Secret) once, after you
+confirm, to create a database role `nudgebee_report` that can only read the columns the
+report needs: no credentials, prompts, tool outputs or chat text. Only that role's URL is
+saved, in `~/.config/nudgebee/db`, readable only by you. Prefer to create the role
+yourself, or no cluster access? `nbdb readonly-role` prints the SQL, and `nbdb login` saves
+the role's URL. Queries refuse to run as a user that could change data. `nbdb logout`
+stops the port-forward and deletes the saved URL.
+
+By default the report collects numbers and short names only. `--examples` adds a few RCA
+summaries for highlights; that text then reaches your Claude session.
+
+Ask Claude, for example: *"Make a Nudgebee impact report for the last four weeks for
+our management review; our engineers cost $70 an hour."*
+
+Hours and money are modelled from per-task engineer minutes (defaults in
+`references/value-model.md`, override any of them); counts and durations are measured.
+The report shows the basis of every value line and keeps value already delivered apart
+from value that is available but not yet collected.
