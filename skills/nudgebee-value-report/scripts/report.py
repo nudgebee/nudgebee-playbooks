@@ -5,6 +5,7 @@
     report.py collect --tenant <uuid> [--accounts <uuid,...>] --from YYYY-MM-DD --to YYYY-MM-DD [--tz Area/City] --out metrics.json
     report.py value   metrics.json [--assumptions assumptions.json] --out value.json
     report.py render  metrics.json value.json [--narrative narrative.json] --out report.html
+    report.py pdf     report.html --out report.pdf      (needs Chrome, Chromium, Edge or Brave installed)
 
 Standard library only. Database access goes through scripts/nbdb (read-only sessions).
 --to is exclusive: --from 2026-12-01 --to 2026-12-17 covers 1-16 December.
@@ -742,6 +743,46 @@ def cmd_render(args):
     print(f"wrote {args.out}")
 
 
+# ---------------------------------------------------------------- pdf
+
+BROWSERS = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+]
+
+
+def find_browser():
+    import shutil
+    for b in ([os.environ["NB_CHROME"]] if os.environ.get("NB_CHROME") else []) + BROWSERS:
+        path = b if os.path.isabs(b) else shutil.which(b)
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
+def cmd_pdf(args):
+    import tempfile
+    browser = find_browser()
+    if not browser:
+        sys.exit("pdf: no Chrome, Chromium, Edge or Brave found (set NB_CHROME to its path), "
+                 "or open the HTML in a browser and use File > Print > Save as PDF")
+    src = os.path.abspath(args.html)
+    out = os.path.abspath(args.out)
+    with tempfile.TemporaryDirectory() as profile:  # a throwaway profile: never the user's own
+        proc = subprocess.run([browser, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+                               f"--user-data-dir={profile}", "--no-pdf-header-footer", f"--print-to-pdf={out}",
+                               "file://" + src], capture_output=True, text=True, timeout=180)
+    if not os.path.exists(out) or os.path.getsize(out) == 0:
+        sys.exit(f"pdf: the browser did not write {out}: {(proc.stderr or '').strip()[-300:]}")
+    os.chmod(out, 0o600)
+    print(f"wrote {out}")
+
+
 def main():
     os.umask(0o077)  # metrics.json, value.json and the report hold the customer's data: readable only by the user
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -765,8 +806,11 @@ def main():
     r.add_argument("value")
     r.add_argument("--narrative")
     r.add_argument("--out", default="report.html")
+    pd = sub.add_parser("pdf")
+    pd.add_argument("html")
+    pd.add_argument("--out", default="report.pdf")
     args = p.parse_args()
-    {"tenants": cmd_tenants, "collect": cmd_collect, "value": cmd_value, "render": cmd_render}[args.cmd](args)
+    {"tenants": cmd_tenants, "collect": cmd_collect, "value": cmd_value, "render": cmd_render, "pdf": cmd_pdf}[args.cmd](args)
 
 
 if __name__ == "__main__":

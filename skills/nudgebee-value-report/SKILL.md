@@ -70,6 +70,7 @@ S="$(mktemp -d)"   # a private folder outside any git repository: the files hold
 <skill>/scripts/report.py value $S/metrics.json --assumptions $S/assumptions.json --out $S/value.json
 # write $S/narrative.json (section 3), then:
 <skill>/scripts/report.py render $S/metrics.json $S/value.json --narrative $S/narrative.json --out $S/report.html
+<skill>/scripts/report.py pdf $S/report.html --out $S/report.pdf
 ```
 
 - `collect` runs every query in `sql/` and writes one JSON (mode 600). A section that fails
@@ -149,9 +150,10 @@ How to write it — `references/narrative.md` has the full guide and examples:
 ## 5. Deliver
 
 - Open the HTML and look at it before handing it over (empty sections, overflowing
-  labels, a "—" where a number should be). It prints cleanly to PDF from a browser
-  (File → Print → Save as PDF) for slides or email.
-- Give the user: the file path, the 3–4 headline numbers, the assumptions used, and any
+  labels, a "—" where a number should be). Then hand over the PDF from `report.py pdf`
+  (A4, for slides or email). It needs Chrome, Chromium, Edge or Brave; without one, or if it
+  fails, tell the user to open the HTML and use File → Print → Save as PDF.
+- Give the user: both file paths (PDF and HTML), the 3–4 headline numbers, the assumptions used, and any
   section that could not be computed on their version.
 - If they want slides, a one-page summary or a different period, re-run `value`/`render`
   from the same `metrics.json` — no need to query again.
