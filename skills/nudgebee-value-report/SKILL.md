@@ -15,25 +15,35 @@ not optional.
 ## 0. Setup — a read-only database connection
 
 `scripts/nbdb` and `scripts/report.py` are in this skill's folder; use their absolute
-paths. They need `psql` and `python3` (standard library only).
+paths. They need `psql` and `python3` (standard library only); `nbdb connect` also needs
+`kubectl` with access to the Nudgebee namespace.
 
-1. Get a connection to the Nudgebee Postgres database. On an on-prem install it usually
-   runs in the cluster; the user can port-forward it themselves, for example
-   `kubectl -n <nudgebee namespace> port-forward svc/<postgres service> 5432:5432`.
-   A read-only database user is best; ask the user to create one if they can.
-2. Ask the user to run this **themselves in a terminal** (it asks for the URL without
-   showing it and saves it to `~/.config/nudgebee/db`, readable only by them):
+1. Ask the user to run this **themselves in a terminal** (namespace and context are theirs):
    ```bash
-   <skill folder>/scripts/nbdb login
+   <skill folder>/scripts/nbdb connect -n <nudgebee namespace> [--context <kube context>]
    ```
-   `NB_DB_URL` in the environment also works and takes precedence. Never ask for the
-   password in chat, never print, log or commit the URL.
-3. Check: `<skill folder>/scripts/nbdb check` — prints the Postgres version, `read_only=on`
-   and recent alert volume.
+   It reads the database URL from the install's Kubernetes Secret (`nudgebee`, key
+   `APP_DATABASE_URL`; `--secret <name>` if they set `global.existingNudgebeeSecretName`),
+   starts a background port-forward when the database runs inside the cluster, connects
+   once, and saves the URL to `~/.config/nudgebee/db` (mode 600). The URL is never printed.
+   No Kubernetes access, or a URL from somewhere else: `nbdb login` asks for it instead
+   (not shown on screen). `NB_DB_URL` in the environment also works and takes precedence.
+2. Check: `<skill folder>/scripts/nbdb check` — prints the Postgres version, `read_only=on`
+   and recent alert volume. "The port-forward has stopped" means: run `nbdb connect` again.
+3. The Secret's URL is the services' own user, which can write. Sessions are read-only by
+   default, but for a hard guarantee suggest a SELECT-only role: `nbdb readonly-role`
+   prints the SQL for an admin to run; then save that role's URL with `nbdb login`.
+4. When the report is done: `nbdb disconnect` stops the port-forward; `nbdb logout` also
+   deletes the saved URL.
 
-Every session `nbdb` opens is read-only (`default_transaction_read_only=on`), in UTC, with
-a 120 s statement timeout. Do not write SQL that changes anything, and do not work around
-the read-only session.
+Never ask for the URL or password in chat, never print, log or commit them, and never
+read the Secret yourself — `nbdb connect` does it without the value passing through you.
+Do not write SQL that changes anything, and do not work around the read-only session.
+
+**Older installs.** A query that needs a table or column this version lacks is skipped
+(listed in `_errors`), and the report names it. Speed and per-alert-type timing fall back
+to an approximate version when runs don't record their start time (`_fallbacks`); the
+report says so. Mention both to the user.
 
 ## 1. Agree the scope
 

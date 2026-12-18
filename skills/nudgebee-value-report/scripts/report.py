@@ -53,6 +53,15 @@ def run_sql_file(path, params):
     return json.loads(out) if out else None
 
 
+def error_line(exc):
+    """The Postgres ERROR line of a failed query (psql prints context lines after it)."""
+    lines = str(exc).splitlines()
+    for ln in lines:
+        if "ERROR:" in ln:
+            return ln.split("ERROR:", 1)[1].strip()[:300]
+    return (lines[-1] if lines else str(exc))[:300]
+
+
 def parse_plan(text):
     try:
         plan = json.loads(text)
@@ -137,7 +146,7 @@ def cmd_collect(args):
         "tz": args.tz,
         "include_unscoped": include_unscoped,
     }
-    metrics, errors = {}, {}
+    metrics, errors, fallbacks = {}, {}, {}
     for name in sorted(os.listdir(SQL_DIR)):
         if not re.match(r"^\d\d_.*\.sql$", name):
             continue
@@ -148,7 +157,17 @@ def cmd_collect(args):
             metrics[key] = run_sql_file(os.path.join(SQL_DIR, name), params)
             sys.stderr.write("ok\n")
         except Exception as exc:  # an older schema lacks a table/column: keep going, report it
-            errors[key] = str(exc).splitlines()[-1][:300]
+            reason = error_line(exc)
+            legacy = os.path.join(SQL_DIR, "legacy", name)
+            if os.path.exists(legacy):
+                try:
+                    metrics[key] = run_sql_file(legacy, params)
+                    fallbacks[key] = reason
+                    sys.stderr.write("ok (older version: approximate)\n")
+                    continue
+                except Exception as exc2:
+                    reason = error_line(exc2)
+            errors[key] = reason
             sys.stderr.write("FAILED\n")
     if isinstance(metrics.get("fixes"), dict):
         metrics["fixes"]["plan_summary"] = summarize_plans(metrics["fixes"].pop("plans", []))
@@ -158,6 +177,7 @@ def cmd_collect(args):
         ex["root_cause"] = ((plan or {}).get("root_cause") or "")[:500]
         ex["fix"] = (acts[0].get("title") or acts[0].get("action") or "")[:300] if acts and isinstance(acts[0], dict) else ""
     metrics["_errors"] = errors
+    metrics["_fallbacks"] = fallbacks
     metrics["_params"] = {k: v for k, v in params.items() if k != "accounts"} | {
         "account_count": len(accounts), "date_from": args.date_from, "date_to": args.date_to}
     with open(args.out, "w") as fh:
@@ -700,6 +720,10 @@ def render(metrics, value, narrative):
     o.append("<li>Investigation and agent durations are capped at one hour each, so one stuck run cannot inflate the totals.</li>")
     for c in nv.get("caveats") or []:
         o.append(f"<li>{E(c)}</li>")
+    if (m.get("_fallbacks") or {}).get("speed"):
+        o.append("<li>This installation's version does not record when an investigation run started, so pick-up and "
+                 "root-cause times are measured from when the run was queued, and re-runs are not separated from automatic runs. "
+                 "Treat them as approximate.</li>")
     if m.get("_errors"):
         o.append(f"<li>Not available on this installation's version: {E(', '.join(m['_errors']))}.</li>")
     o.append("</ul></div><footer>Prepared with Nudgebee.</footer></div></body></html>")

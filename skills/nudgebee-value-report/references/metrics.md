@@ -56,3 +56,5 @@ window (small differences come from the time-zone day boundaries).
   alerts (by severity or rules). Report the rate honestly and recommend widening it.
 - `ai_cost.unpriced_calls` > 0: some model calls had no price; the cost is a floor.
 - Anything in `_errors`: that section isn't available on this version — say so.
+- Anything in `_fallbacks`: computed by `sql/legacy/` because this version lacks a column
+  (e.g. when a run started). The numbers are approximate; the report adds a note.

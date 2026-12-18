@@ -167,15 +167,18 @@ engineer hours and money saved, and the further savings Nudgebee has already fou
 It writes one HTML file that prints cleanly to PDF.
 
 It comes with the same plugin as the automation skill (install it as above). It needs
-`psql` and `python3`, and a connection to the Nudgebee Postgres database, best with a
-read-only user. Save the database URL once from a terminal (asked, not shown, stored in
-`~/.config/nudgebee/db`, readable only by you):
+`psql` and `python3`. On a Kubernetes install, connect once from a terminal; it reads the
+database URL from the install's Secret, port-forwards the database if it runs in the
+cluster, and saves the URL to `~/.config/nudgebee/db`, readable only by you, without
+showing it:
 
 ```bash
-~/.claude/plugins/marketplaces/nudgebee/skills/nudgebee-value-report/scripts/nbdb login
+~/.claude/plugins/marketplaces/nudgebee/skills/nudgebee-value-report/scripts/nbdb connect -n <namespace>
 ```
 
-Every session it opens is read-only. `NB_DB_URL` in the environment also works.
+Without cluster access, `nbdb login` asks for a Postgres URL instead. Every session is
+read-only by default; `nbdb readonly-role` prints SQL for a SELECT-only role if you want
+that guaranteed by the database. `nbdb disconnect` stops the port-forward.
 
 Ask Claude, for example: *"Make a Nudgebee impact report for the last four weeks for
 our management review; our engineers cost $70 an hour."*

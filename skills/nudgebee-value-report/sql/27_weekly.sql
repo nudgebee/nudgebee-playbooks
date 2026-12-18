@@ -20,11 +20,15 @@ alerts AS (
     AND e.created_at >= :'from'::timestamp AND e.created_at < :'to'::timestamp
     AND e.aggregation_key IS DISTINCT FROM 'ConfigurationChange/KubernetesResource/Change'
   GROUP BY 1
+),
+weeks AS (
+  SELECT wk FROM alerts UNION SELECT wk FROM per_inv
 )
 SELECT COALESCE(json_agg(t ORDER BY t.week), '[]'::json) FROM (
-  SELECT p.wk::text AS week, COUNT(*) AS investigations,
-         COUNT(*) FILTER (WHERE p.sop_followed) AS sop_followed,
-         COUNT(*) FILTER (WHERE p.fix) AS fix_proposed,
-         (SELECT n FROM alerts a WHERE a.wk = p.wk) AS alerts
-  FROM per_inv p GROUP BY p.wk
+  SELECT w.wk::text AS week,
+         (SELECT COUNT(*) FROM per_inv p WHERE p.wk = w.wk) AS investigations,
+         (SELECT COUNT(*) FROM per_inv p WHERE p.wk = w.wk AND p.sop_followed) AS sop_followed,
+         (SELECT COUNT(*) FROM per_inv p WHERE p.wk = w.wk AND p.fix) AS fix_proposed,
+         COALESCE((SELECT n FROM alerts a WHERE a.wk = w.wk), 0) AS alerts
+  FROM weeks w
 ) t;
